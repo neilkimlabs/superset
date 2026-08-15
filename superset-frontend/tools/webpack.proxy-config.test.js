@@ -18,7 +18,8 @@
  */
 const http = require('http');
 const zlib = require('zlib');
-const { ZSTDCompress } = require('simple-zstd');
+const { execFileSync } = require('child_process');
+const { compressBuffer } = require('simple-zstd');
 const { createProxyMiddleware } = require('http-proxy-middleware');
 
 // yargs ships ESM-only and jest's default transform doesn't cover
@@ -82,21 +83,30 @@ async function closeAll(...servers) {
   );
 }
 
-// simple-zstd only exposes streaming (de)compressors backed by the system
-// zstd binary, not a buffer-in/buffer-out helper -- wrap ZSTDCompress so the
-// tests below can compress a fixture in one call.
-function compressBuffer(buffer, level = 3) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    const compressor = ZSTDCompress(level);
-    compressor.on('data', chunk => chunks.push(chunk));
-    compressor.on('end', () => resolve(Buffer.concat(chunks)));
-    compressor.on('error', reject);
-    compressor.end(buffer);
-  });
+// Counts `zstd` child processes owned by this test process, so a failed
+// decompression can be asserted to leave nothing behind.
+function countZstdChildren() {
+  const output = execFileSync('ps', [
+    '-o',
+    'pid=,args=',
+    '--ppid',
+    String(process.pid),
+  ]).toString();
+  return output
+    .split('\n')
+    .filter(line => /(^|\/)zstd\b/.test(line.replace(/^\s*\d+\s+/, ''))).length;
 }
 
 describe('webpack.proxy-config zstd/gzip HTML decompression', () => {
+  test('compresses a fixture through the v2 buffer API and round-trips it', async () => {
+    // Pins the v2 helper the fixtures below rely on: promise-returning
+    // `compressBuffer` replaces v1's synchronous `ZSTDCompress` stream.
+    const compressed = await compressBuffer(Buffer.from('round trip'), 3);
+    expect(compressed.subarray(0, 4)).toEqual(
+      Buffer.from([0x28, 0xb5, 0x2f, 0xfd]),
+    );
+  });
+
   test('decompresses a complete zstd-encoded HTML response and injects the [DEV] title', async () => {
     const html =
       '<html><head><title>Superset</title></head><body>hi</body></html>';
@@ -167,6 +177,12 @@ describe('webpack.proxy-config zstd/gzip HTML decompression', () => {
           hangGuard,
         ]);
         expect(body).toContain('Error requesting');
+
+        // `pipeline()` destroys the decompression stream on the upstream
+        // failure; v2's Duplex forwards that to the backing `zstd -d`
+        // child, so no orphan should survive the failed request.
+        await new Promise(resolve => setTimeout(resolve, 500));
+        expect(countZstdChildren()).toBe(0);
       } finally {
         clearTimeout(hangGuardTimer);
         await closeAll(proxy, backend);

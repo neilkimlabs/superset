@@ -19,7 +19,7 @@
 const zlib = require('zlib');
 const { Writable } = require('stream');
 const { pipeline } = require('stream/promises');
-const { ZSTDDecompress } = require('simple-zstd');
+const { decompress } = require('simple-zstd');
 
 const yargs = require('yargs');
 const { hideBin } = require('yargs/helpers');
@@ -122,16 +122,6 @@ function copyHeaders(originalResponse, response) {
 async function processHTML(proxyResponse, response) {
   const responseEncoding = proxyResponse.headers['content-encoding'];
   let uncompress;
-  // `simple-zstd`'s decompress stream is backed by a real `zstd -d` child
-  // process, but the stream it hands back doesn't forward `.destroy()` to
-  // that child -- so when `pipeline` below destroys it on an upstream
-  // error, the child is left running with its stdin still open instead of
-  // exiting. Track the underlying process (via the `started` event
-  // `simple-zstd` emits once it's actually spawned) so it can be killed
-  // explicitly; `killZstdChild` covers the race where destruction happens
-  // before that event fires.
-  let zstdChild;
-  let killZstdChild = false;
 
   // decode GZIP response
   if (responseEncoding === 'gzip') {
@@ -141,14 +131,11 @@ async function processHTML(proxyResponse, response) {
   } else if (responseEncoding === 'deflate') {
     uncompress = zlib.createInflate();
   } else if (responseEncoding === 'zstd') {
-    uncompress = ZSTDDecompress();
-    uncompress.once('started', childProcess => {
-      if (killZstdChild) {
-        childProcess.kill();
-      } else {
-        zstdChild = childProcess;
-      }
-    });
+    // `simple-zstd` v2 spawns the backing `zstd -d` child process during
+    // this await and returns a Duplex whose `_destroy()` terminates that
+    // child, so `pipeline()` destroying the stream on an upstream failure
+    // is enough to reap it -- no manual child tracking is required.
+    uncompress = await decompress();
   }
 
   const chunks = [];
@@ -159,28 +146,20 @@ async function processHTML(proxyResponse, response) {
     },
   });
 
-  try {
-    // `pipeline` (unlike `.pipe()`) destroys every stream in the chain --
-    // and rejects -- as soon as any one of them errors or closes
-    // prematurely. A proxied backend connection dying mid-response (e.g.
-    // the Flask dev server's reloader restarting on a file save) is
-    // exactly that case: plain `.pipe()` never forwards the upstream
-    // error/close to `uncompress`, so `uncompress` (and, for `zstd`, the
-    // child process backing it) sits waiting for input that will never
-    // arrive, `end`/`error` never fire, and the client-facing response
-    // hangs forever instead of failing fast.
-    await pipeline(
-      ...(uncompress
-        ? [proxyResponse, uncompress, collector]
-        : [proxyResponse, collector]),
-    );
-  } finally {
-    if (zstdChild) {
-      zstdChild.kill();
-    } else {
-      killZstdChild = true;
-    }
-  }
+  // `pipeline` (unlike `.pipe()`) destroys every stream in the chain --
+  // and rejects -- as soon as any one of them errors or closes
+  // prematurely. A proxied backend connection dying mid-response (e.g.
+  // the Flask dev server's reloader restarting on a file save) is
+  // exactly that case: plain `.pipe()` never forwards the upstream
+  // error/close to `uncompress`, so `uncompress` (and, for `zstd`, the
+  // child process backing it) sits waiting for input that will never
+  // arrive, `end`/`error` never fire, and the client-facing response
+  // hangs forever instead of failing fast.
+  await pipeline(
+    ...(uncompress
+      ? [proxyResponse, uncompress, collector]
+      : [proxyResponse, collector]),
+  );
 
   response.end(toDevHTML(Buffer.concat(chunks).toString()));
 }
