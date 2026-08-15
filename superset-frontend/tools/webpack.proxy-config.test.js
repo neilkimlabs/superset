@@ -111,19 +111,33 @@ async function withSpawnedZstdProcesses(run) {
   }
 }
 
+const hasExited = child => child.exitCode !== null || child.signalCode !== null;
+
+/**
+ * `ProcessDuplex` sends SIGTERM and only falls back to SIGKILL a second later,
+ * and the exit is reported asynchronously after that, so wait comfortably
+ * longer than that fallback window before declaring a child orphaned.
+ */
+const CHILD_EXIT_TIMEOUT_MS = 5000;
+
 async function expectNoSurvivingProcesses(children) {
   expect(children.length).toBeGreaterThan(0);
-  const alive = () =>
-    children.filter(
-      child => child.exitCode === null && child.signalCode === null,
-    );
-  // Termination is signalled asynchronously, so allow a short grace period.
-  const deadline = Date.now() + 1000;
-  while (alive().length > 0 && Date.now() < deadline) {
-    // eslint-disable-next-line no-await-in-loop
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
-  expect(alive()).toHaveLength(0);
+  const exits = children.map(child =>
+    hasExited(child)
+      ? Promise.resolve()
+      : new Promise((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error(`zstd child ${child.pid} never exited`)),
+            CHILD_EXIT_TIMEOUT_MS,
+          );
+          child.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        }),
+  );
+  await Promise.all(exits);
+  expect(children.filter(child => !hasExited(child))).toHaveLength(0);
 }
 
 describe('webpack.proxy-config zstd/gzip HTML decompression', () => {
