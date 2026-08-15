@@ -18,7 +18,8 @@
  */
 const http = require('http');
 const zlib = require('zlib');
-const { ZSTDCompress } = require('simple-zstd');
+const childProcess = require('child_process');
+const { compressBuffer } = require('simple-zstd');
 const { createProxyMiddleware } = require('http-proxy-middleware');
 
 // yargs ships ESM-only and jest's default transform doesn't cover
@@ -82,18 +83,61 @@ async function closeAll(...servers) {
   );
 }
 
-// simple-zstd only exposes streaming (de)compressors backed by the system
-// zstd binary, not a buffer-in/buffer-out helper -- wrap ZSTDCompress so the
-// tests below can compress a fixture in one call.
-function compressBuffer(buffer, level = 3) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    const compressor = ZSTDCompress(level);
-    compressor.on('data', chunk => chunks.push(chunk));
-    compressor.on('end', () => resolve(Buffer.concat(chunks)));
-    compressor.on('error', reject);
-    compressor.end(buffer);
-  });
+/**
+ * Records every `zstd` child process `simple-zstd` spawns while `run()` is
+ * executing, so tests can assert none of them outlive the request that
+ * created them. The dev proxy has regressed on exactly that before: the
+ * decompression stream being torn down without its child exiting leaves an
+ * orphaned `zstd -d` process behind for every failed request.
+ */
+async function withSpawnedZstdProcesses(run) {
+  const realSpawn = childProcess.spawn;
+  const spawned = [];
+  const spawnSpy = jest
+    .spyOn(childProcess, 'spawn')
+    .mockImplementation((command, ...rest) => {
+      const child = realSpawn(command, ...rest);
+      if (String(command).includes('zstd')) {
+        spawned.push(child);
+      }
+      return child;
+    });
+
+  try {
+    const result = await run();
+    return { result, spawned };
+  } finally {
+    spawnSpy.mockRestore();
+  }
+}
+
+const hasExited = child => child.exitCode !== null || child.signalCode !== null;
+
+/**
+ * `ProcessDuplex` sends SIGTERM and only falls back to SIGKILL a second later,
+ * and the exit is reported asynchronously after that, so wait comfortably
+ * longer than that fallback window before declaring a child orphaned.
+ */
+const CHILD_EXIT_TIMEOUT_MS = 5000;
+
+async function expectNoSurvivingProcesses(children) {
+  expect(children.length).toBeGreaterThan(0);
+  const exits = children.map(child =>
+    hasExited(child)
+      ? Promise.resolve()
+      : new Promise((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error(`zstd child ${child.pid} never exited`)),
+            CHILD_EXIT_TIMEOUT_MS,
+          );
+          child.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        }),
+  );
+  await Promise.all(exits);
+  expect(children.filter(child => !hasExited(child))).toHaveLength(0);
 }
 
 describe('webpack.proxy-config zstd/gzip HTML decompression', () => {
@@ -105,6 +149,32 @@ describe('webpack.proxy-config zstd/gzip HTML decompression', () => {
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
         'content-encoding': 'zstd',
+      });
+      res.end(compressed);
+    });
+    const proxy = await startProxy(backend.address().port);
+
+    try {
+      const { result, spawned } = await withSpawnedZstdProcesses(() =>
+        get(proxy.address().port),
+      );
+      expect(result.statusCode).toBe(200);
+      expect(result.body).toContain('[DEV] Superset');
+      expect(result.body).toContain('<body>hi</body>');
+      await expectNoSurvivingProcesses(spawned);
+    } finally {
+      await closeAll(proxy, backend);
+    }
+  });
+
+  test('decompresses a complete gzip-encoded HTML response and injects the [DEV] title', async () => {
+    const html =
+      '<html><head><title>Superset</title></head><body>hi</body></html>';
+    const compressed = zlib.gzipSync(Buffer.from(html));
+    const backend = await startBackend((req, res) => {
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-encoding': 'gzip',
       });
       res.end(compressed);
     });
@@ -162,17 +232,19 @@ describe('webpack.proxy-config zstd/gzip HTML decompression', () => {
         // completes with the original status; what matters is that it
         // completes at all, promptly, with the error surfaced in the body
         // instead of the connection hanging indefinitely.
-        const { body } = await Promise.race([
-          get(proxy.address().port),
-          hangGuard,
-        ]);
-        expect(body).toContain('Error requesting');
+        const { result, spawned } = await withSpawnedZstdProcesses(() =>
+          Promise.race([get(proxy.address().port), hangGuard]),
+        );
+        expect(result.body).toContain('Error requesting');
+        // The failed request must not leave the `zstd -d` process it spawned
+        // running with its stdin still open.
+        await expectNoSurvivingProcesses(spawned);
       } finally {
         clearTimeout(hangGuardTimer);
         await closeAll(proxy, backend);
       }
     },
-    HANG_GUARD_MS + 1000,
+    HANG_GUARD_MS + 3000,
   );
 
   test(
