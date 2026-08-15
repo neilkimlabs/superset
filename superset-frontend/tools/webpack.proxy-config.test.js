@@ -31,6 +31,9 @@ jest.mock('yargs', () => jest.fn(() => ({ parse: () => ({}) })));
 jest.mock('yargs/helpers', () => ({ hideBin: argv => argv }));
 
 const HANG_GUARD_MS = 2000;
+// `simple-zstd` closes the child's stdin, sends SIGTERM and only force-kills
+// it a second later, so allow comfortably more than that full window.
+const ORPHAN_GUARD_MS = 5000;
 
 /**
  * Wires the real dev proxy config to a real HTTP server, exactly the way
@@ -84,17 +87,29 @@ async function closeAll(...servers) {
 }
 
 // Counts `zstd` child processes owned by this test process, so a failed
-// decompression can be asserted to leave nothing behind.
+// decompression can be asserted to leave nothing behind. Selecting by parent
+// pid is done in JS rather than with `ps --ppid`, which the BSD `ps` on macOS
+// -- a first-class Superset development platform -- does not support.
 function countZstdChildren() {
-  const output = execFileSync('ps', [
-    '-o',
-    'pid=,args=',
-    '--ppid',
-    String(process.pid),
-  ]).toString();
-  return output
-    .split('\n')
-    .filter(line => /(^|\/)zstd\b/.test(line.replace(/^\s*\d+\s+/, ''))).length;
+  const output = execFileSync('ps', ['-A', '-o', 'ppid=,args=']).toString();
+  return output.split('\n').filter(line => {
+    const [, ppid, command] = line.match(/^\s*(\d+)\s+(.*)$/) ?? [];
+    return Number(ppid) === process.pid && /(^|\/)zstd\b/.test(command);
+  }).length;
+}
+
+// Polls instead of sleeping a fixed amount: termination is asynchronous and
+// its worst case is the library's force-kill fallback, but the common case
+// resolves in a few milliseconds.
+async function waitForNoZstdChildren() {
+  const deadline = Date.now() + ORPHAN_GUARD_MS;
+  let remaining = countZstdChildren();
+  while (remaining > 0 && Date.now() < deadline) {
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise(resolve => setTimeout(resolve, 50));
+    remaining = countZstdChildren();
+  }
+  return remaining;
 }
 
 describe('webpack.proxy-config zstd/gzip HTML decompression', () => {
@@ -181,14 +196,13 @@ describe('webpack.proxy-config zstd/gzip HTML decompression', () => {
         // `pipeline()` destroys the decompression stream on the upstream
         // failure; v2's Duplex forwards that to the backing `zstd -d`
         // child, so no orphan should survive the failed request.
-        await new Promise(resolve => setTimeout(resolve, 500));
-        expect(countZstdChildren()).toBe(0);
+        expect(await waitForNoZstdChildren()).toBe(0);
       } finally {
         clearTimeout(hangGuardTimer);
         await closeAll(proxy, backend);
       }
     },
-    HANG_GUARD_MS + 1000,
+    HANG_GUARD_MS + ORPHAN_GUARD_MS + 1000,
   );
 
   test(
